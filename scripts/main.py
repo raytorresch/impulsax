@@ -89,8 +89,19 @@ def main():
             urls = lic.get("pliego_administrativo_urls") or lic.get("otros_documentos_urls") or []
             log.info("[%d/%d] Procesando pliego de expediente %s (%d docs candidatos)",
                       i, len(candidatas), lic.get("expediente"), len(urls))
-            extra = procesar_pliego_administrativo(lic.get("expediente") or f"sin_exp_{i}", urls)
-            lic.update(extra)
+            try:
+                extra = procesar_pliego_administrativo(lic.get("expediente") or f"sin_exp_{i}", urls)
+                lic.update(extra)
+            except Exception:
+                log.exception("Fallo no previsto en expediente %s; se deja sin datos de pliego "
+                              "y se continúa con el resto.", lic.get("expediente"))
+                lic.update({
+                    "forma_pago": "error inesperado al procesar (ver log)",
+                    "baja_temeraria": "error inesperado al procesar (ver log)",
+                    "prorroga_detalle": "error inesperado al procesar (ver log)",
+                    "baremo_detalle": [],
+                    "pliego_url_usado": None,
+                })
 
     out_path = exportar(candidatas, fecha_objetivo)
     log.info("Resultado exportado a: %s", out_path)
