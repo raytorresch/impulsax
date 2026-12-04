@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 from datetime import date, datetime
 from typing import Iterator, Optional
 
@@ -30,10 +31,25 @@ log = logging.getLogger("placsp.feed")
 
 
 @retry(stop=stop_after_attempt(4), wait=wait_exponential(multiplier=1, min=2, max=30))
-def _get(url: str) -> bytes:
-    resp = requests.get(url, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
-    resp.raise_for_status()
-    return resp.content
+def _download_to_file(url: str, dest: str) -> None:
+    """
+    Descarga en streaming directo a disco (sin acumular el cuerpo en RAM).
+
+    Algunas páginas de este feed son archivos consolidados grandes (no los
+    ~500 entries pequeños que cabría esperar de un feed paginado normal), así
+    que cargar el cuerpo completo en memoria con resp.content, y LUEGO otra
+    vez como árbol DOM con etree.fromstring(), puede duplicar varias veces el
+    tamaño del archivo en RAM. En una máquina con poca memoria eso termina en
+    un OOM-kill silencioso del kernel (sin traceback de Python).
+    """
+    tmp = dest + ".part"
+    with requests.get(url, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT, stream=True) as resp:
+        resp.raise_for_status()
+        with open(tmp, "wb") as fh:
+            for chunk in resp.iter_content(chunk_size=1 << 16):
+                if chunk:
+                    fh.write(chunk)
+    os.replace(tmp, dest)
 
 
 def _cache_path(url: str) -> str:
@@ -42,16 +58,13 @@ def _cache_path(url: str) -> str:
     return os.path.join(CACHE_DIR, f"feed_{h}.atom")
 
 
-def fetch_page(url: str, use_cache: bool = True) -> bytes:
-    """Descarga una página del feed, cacheando en disco por URL exacta."""
+def fetch_page_to_disk(url: str, use_cache: bool = True) -> str:
+    """Descarga una página del feed a disco (streaming) y devuelve la ruta."""
     path = _cache_path(url)
     if use_cache and os.path.exists(path):
-        with open(path, "rb") as fh:
-            return fh.read()
-    content = _get(url)
-    with open(path, "wb") as fh:
-        fh.write(content)
-    return content
+        return path
+    _download_to_file(url, path)
+    return path
 
 
 def _text(el, xpath: str) -> Optional[str]:
@@ -174,6 +187,83 @@ def _entry_date(entry_dict: dict) -> Optional[date]:
         return None
 
 
+_ATOM_ENTRY_TAG = f"{{{NS['atom']}}}entry"
+
+# Cuánto del principio del archivo se escanea (como texto, sin parsear XML)
+# buscando el <link rel="next">. Los links de paginación a nivel de <feed>
+# (self/first/last/prev/next) van, por convención (RFC 5005) y según los
+# ejemplos de la propia especificación de PLACSP, en el bloque de metadatos
+# ANTES de la primera <entry> — unos pocos cientos de bytes, normalmente.
+# 4 MiB es un margen generoso frente a eso.
+_NEXT_LINK_SCAN_BYTES = 4 * 1024 * 1024
+_NEXT_LINK_RE = re.compile(
+    rb'<(?:[\w.-]+:)?link\b(?=[^>]*\brel=["\']next["\'])[^>]*\bhref=["\']([^"\']+)["\']'
+    rb'|<(?:[\w.-]+:)?link\b(?=[^>]*\bhref=["\']([^"\']+)["\'])[^>]*\brel=["\']next["\']',
+    re.IGNORECASE,
+)
+
+
+def find_next_link(path: str) -> Optional[str]:
+    """
+    Busca el href del <link rel="next"> leyendo solo el principio del
+    archivo como texto plano (sin construir ningún árbol XML), tolerando que
+    `rel` y `href` aparezcan en cualquier orden dentro de la etiqueta.
+
+    Deliberadamente NO se hace con XPath/iterparse: ese link vive en el
+    <feed> raíz, fuera de cualquier <entry>, y mezclar su manejo con el
+    parseo en streaming de entries (que sí necesita limpiar memoria
+    agresivamente) es precisamente lo que causaba el bug de truncar entries
+    a medio parsear (ver nota en stream_parse_page).
+    """
+    with open(path, "rb") as fh:
+        head = fh.read(_NEXT_LINK_SCAN_BYTES)
+    m = _NEXT_LINK_RE.search(head)
+    if not m:
+        log.warning(
+            "No se encontró <link rel=\"next\"> en los primeros %d bytes de %s; "
+            "si faltan licitaciones de fechas anteriores, revisar manualmente.",
+            _NEXT_LINK_SCAN_BYTES, path,
+        )
+        return None
+    href = m.group(1) or m.group(2)
+    return href.decode("utf-8")
+
+
+def stream_parse_page(fileobj) -> Iterator[dict]:
+    """
+    Parsea las <entry> de una página con memoria acotada: en vez de construir
+    el árbol DOM completo (etree.fromstring, que mantiene TODA la página en
+    RAM a la vez), usa iterparse filtrado a la etiqueta <entry> y libera cada
+    una apenas se extrajo su información.
+
+    El filtro de iterparse se limita A PROPÓSITO a <entry> únicamente (nunca
+    a <link>): un <entry> también contiene su propio <link> interno (el
+    enlace al detalle de la licitación), y si ese <link> también disparara
+    la limpieza de memoria, borraría los hermanos ya vistos DENTRO del
+    <entry> (título, resumen...) antes de que el propio <entry> terminara de
+    parsearse — truncando los datos que parse_entry() necesita leer.
+    """
+    context = etree.iterparse(
+        fileobj,
+        events=("end",),
+        tag=_ATOM_ENTRY_TAG,
+        huge_tree=True,      # el feed puede traer archivos consolidados grandes
+        resolve_entities=False,
+        no_network=True,
+    )
+    for _event, elem in context:
+        yield parse_entry(elem)
+
+        # Libera esta entrada y las hermanas ya procesadas; el padre (<feed>)
+        # y sus atributos/namespaces no se tocan, así que el resto del
+        # documento se sigue parseando con normalidad.
+        elem.clear(keep_tail=False)
+        parent = elem.getparent()
+        if parent is not None:
+            while elem.getprevious() is not None:
+                del parent[0]
+
+
 def iter_entries_for_date(fecha_objetivo: date, use_cache: bool = True) -> Iterator[dict]:
     """
     Recorre el feed paginando hacia atrás (rel="next") hasta encontrar y
@@ -190,22 +280,25 @@ def iter_entries_for_date(fecha_objetivo: date, use_cache: bool = True) -> Itera
     while url and pagina < MAX_PAGINAS:
         pagina += 1
         log.info("Descargando página %d: %s", pagina, url)
-        content = fetch_page(url, use_cache=use_cache)
-        root = etree.fromstring(content)
+        path = fetch_page_to_disk(url, use_cache=use_cache)
 
-        entries = root.xpath("./atom:entry", namespaces=NS)
-        if not entries:
-            break
+        # El link de paginación se busca aparte (texto plano, inicio del
+        # archivo) antes de parsear las entries, ver docstring de cada función.
+        next_url = find_next_link(path)
 
         fechas_en_pagina = []
-        for entry in entries:
-            # Las entradas eliminadas (tombstones) se ignoran.
-            parsed = parse_entry(entry)
-            d = _entry_date(parsed)
-            fechas_en_pagina.append(d)
-            if d == fecha_objetivo:
-                vistos_fecha_objetivo = True
-                yield parsed
+        vio_entries = False
+        with open(path, "rb") as fh:
+            for parsed in stream_parse_page(fh):
+                vio_entries = True
+                d = _entry_date(parsed)
+                fechas_en_pagina.append(d)
+                if d == fecha_objetivo:
+                    vistos_fecha_objetivo = True
+                    yield parsed
+
+        if not vio_entries:
+            break
 
         # Si ya vimos la fecha objetivo y esta página es toda anterior a ella,
         # no hace falta seguir paginando.
@@ -214,8 +307,7 @@ def iter_entries_for_date(fecha_objetivo: date, use_cache: bool = True) -> Itera
             log.info("Fecha objetivo agotada en página %d, se detiene la paginación.", pagina)
             break
 
-        next_links = root.xpath("./atom:link[@rel='next']/@href", namespaces=NS)
-        url = next_links[0] if next_links else None
+        url = next_url
 
     if pagina >= MAX_PAGINAS:
         log.warning("Se alcanzó MAX_PAGINAS (%d) sin confirmar el fin de la fecha objetivo.",
