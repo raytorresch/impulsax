@@ -62,20 +62,36 @@ TIMEOUT_PARSEO_SEGUNDOS = 60
 MAX_PAGINAS_PDF = 60
 
 
+class _DescargaTruncada(Exception):
+    """Señal interna para que tenacity reintente: el cuerpo llegó incompleto."""
+
+
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=20))
 def _download(url: str, dest: str) -> Optional[str]:
     """
-    Descarga en streaming con tope de tamaño: si el Content-Type/longitud
-    declarada (o lo efectivamente recibido) supera MAX_PDF_BYTES, se aborta
-    y se borra el archivo parcial — se trata como "demasiado grande para
-    procesar aquí" en vez de intentarlo y arriesgar otro OOM.
+    Descarga en streaming con tope de tamaño Y verificación de integridad.
+
+    Dos salvaguardas distintas:
+    1. Tope de tamaño: si el Content-Length declarado (o lo efectivamente
+       recibido) supera MAX_PDF_BYTES, se aborta y se borra el archivo
+       parcial — se trata como "demasiado grande para procesar aquí".
+    2. Integridad: `requests`/urllib3 NO lanzan error si el servidor cierra
+       la conexión antes de enviar todos los bytes prometidos en
+       Content-Length — iter_content() simplemente deja de producir datos.
+       Sin este chequeo, un PDF truncado se guarda como si fuera válido, y
+       como descargar_pliego() solo comprueba "¿existe el archivo?" (no
+       "¿es válido?"), queda cacheado y corrupto para siempre (esto es
+       justo lo que pasó con el expediente CESDA 2089/2026: "Unexpected
+       EOF" al parsear). Aquí se compara el total recibido contra el
+       declarado y, si no coincide, se borra y se reintenta.
     """
     with requests.get(url, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT, stream=True) as resp:
         resp.raise_for_status()
         declarado = resp.headers.get("Content-Length")
-        if declarado and int(declarado) > MAX_PDF_BYTES:
+        declarado_bytes = int(declarado) if declarado else None
+        if declarado_bytes and declarado_bytes > MAX_PDF_BYTES:
             log.warning("Pliego %s declara %.1f MB (> límite), se omite la descarga.",
-                        url, int(declarado) / 1e6)
+                        url, declarado_bytes / 1e6)
             return None
 
         total = 0
@@ -91,7 +107,25 @@ def _download(url: str, dest: str) -> Optional[str]:
                     os.remove(dest)
                     return None
                 fh.write(chunk)
+
+        if declarado_bytes is not None and total != declarado_bytes:
+            os.remove(dest)
+            raise _DescargaTruncada(
+                f"{url}: se recibieron {total} bytes, se esperaban {declarado_bytes}"
+            )
     return dest
+
+
+def _cache_valido(path: str) -> bool:
+    """Un PDF cacheado de una corrida anterior podría estar corrupto/truncado
+    (ver nota en _download sobre el caso CESDA); no basta con "existe"."""
+    try:
+        if os.path.getsize(path) == 0:
+            return False
+        with open(path, "rb") as fh:
+            return fh.read(5) == b"%PDF-"
+    except OSError:
+        return False
 
 
 def descargar_pliego(expediente: str, url: str) -> Optional[str]:
@@ -100,7 +134,10 @@ def descargar_pliego(expediente: str, url: str) -> Optional[str]:
     nombre = nombre.replace("/", "_")
     dest = os.path.join(PLIEGOS_DIR, nombre)
     if os.path.exists(dest):
-        return dest
+        if _cache_valido(dest):
+            return dest
+        log.warning("Caché inválida para %s, se vuelve a descargar.", dest)
+        os.remove(dest)
     try:
         return _download(url, dest)
     except Exception:

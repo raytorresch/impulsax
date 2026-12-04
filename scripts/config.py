@@ -7,8 +7,16 @@ Así, para "extenderlo a otra plataforma / escalar" basta con añadir
 otra entrada en FEEDS o cambiar estos parámetros vía CLI.
 """
 
+import os
 from dataclasses import dataclass, field
 from datetime import date
+
+# Raíz del proyecto = carpeta padre de scripts/ (donde vive este config.py).
+# Antes estas rutas estaban escritas a fuego como "/home/claude/licitaciones/..."
+# (la ruta del entorno donde se escribió el código originalmente) en vez de
+# relativas al proyecto — en cualquier otra máquina (tu droplet incluido) eso
+# creaba una carpeta ajena al repo en vez de usar ./data dentro del proyecto.
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Feed oficial de sindicación de licitaciones (todas las publicadas en
 # perfiles de contratante alojados en la PLACSP, excluyendo contratos menores).
@@ -59,9 +67,9 @@ KEYWORDS_OBJETIVO = [
 
 IMPORTE_MAXIMO = 70_000.0  # € sin IVA, según el reto
 
-OUTPUT_DIR = "/home/claude/licitaciones/data"
-CACHE_DIR = "/home/claude/licitaciones/data/cache"
-PLIEGOS_DIR = "/home/claude/licitaciones/data/pliegos"
+OUTPUT_DIR = os.path.join(_PROJECT_ROOT, "data")
+CACHE_DIR = os.path.join(_PROJECT_ROOT, "data", "cache")
+PLIEGOS_DIR = os.path.join(_PROJECT_ROOT, "data", "pliegos")
 
 HTTP_TIMEOUT = 30
 HTTP_HEADERS = {

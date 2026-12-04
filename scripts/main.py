@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import time
 from datetime import date, timedelta
 
 from config import Filtros
@@ -95,6 +96,12 @@ def main():
             urls = lic.get("pliego_administrativo_urls") or lic.get("otros_documentos_urls") or []
             log.info("[%d/%d] Procesando pliego de expediente %s (%d docs candidatos)",
                       i, len(candidatas), lic.get("expediente"), len(urls))
+            if urls:
+                # Pequeño espaciado antes de cada descarga: dos expedientes de
+                # este lote dieron 500 del servidor tras pedir ~40 PDFs
+                # seguidos muy rápido — podría ser rate-limiting del lado de
+                # PLACSP. No cuesta nada probar a espaciar un poco las pegadas.
+                time.sleep(1.5)
             try:
                 extra = procesar_pliego_administrativo(lic.get("expediente") or f"sin_exp_{i}", urls)
                 lic.update(extra)
