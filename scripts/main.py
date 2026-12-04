@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Scraper de licitaciones PLACSP — reto FDE Impulsax.
 
@@ -84,6 +83,13 @@ def main():
         log.warning("Sin resultados. Revisa MAX_PAGINAS en config.py si la fecha es muy "
                     "antigua, o confirma que el feed tiene datos para ese día.")
 
+    # Checkpoint inmediato: si el proceso muriera aquí mismo (OOM, Ctrl+C, lo
+    # que sea), ya queda un Excel en disco con los datos del feed (fase 1),
+    # que no dependen de la parte frágil (descargar/parsear PDFs de terceros).
+    out_path = exportar(candidatas, fecha_objetivo)
+    log.info("Checkpoint de fase 1 exportado a: %s (%d licitaciones, sin datos de pliego aún)",
+              out_path, len(candidatas))
+
     if not args.sin_pliegos:
         for i, lic in enumerate(candidatas, start=1):
             urls = lic.get("pliego_administrativo_urls") or lic.get("otros_documentos_urls") or []
@@ -93,6 +99,9 @@ def main():
                 extra = procesar_pliego_administrativo(lic.get("expediente") or f"sin_exp_{i}", urls)
                 lic.update(extra)
             except Exception:
+                # Red de seguridad final: procesar_pliego_administrativo ya aísla cada
+                # PDF en un subproceso, pero si algo fallara de todos modos aquí, no
+                # debe perderse el resto del lote (ni las 40 licitaciones ya resueltas).
                 log.exception("Fallo no previsto en expediente %s; se deja sin datos de pliego "
                               "y se continúa con el resto.", lic.get("expediente"))
                 lic.update({
@@ -103,8 +112,13 @@ def main():
                     "pliego_url_usado": None,
                 })
 
-    out_path = exportar(candidatas, fecha_objetivo)
-    log.info("Resultado exportado a: %s", out_path)
+            # Re-exporta tras CADA licitación procesada (no solo al final). Con
+            # 41 licitaciones esto es barato (milisegundos) y significa que un
+            # "Killed" a mitad de camino ya no borra el trabajo bueno: el
+            # Excel en disco siempre refleja el progreso más reciente posible.
+            out_path = exportar(candidatas, fecha_objetivo)
+
+    log.info("Resultado final exportado a: %s", out_path)
     print(out_path)
 
 
